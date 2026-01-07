@@ -137,12 +137,255 @@ class PdfParser(BaseBookParser):
         pass
 
     def get_chapters(self):
-        # PDF specific implementation because it doesn't use nav structure
-        chapters = []
-        if self.pdf_doc:
-            for i in range(len(self.pdf_doc)):
-                chapters.append((f"page_{i+1}", f"Page {i+1}"))
-        return chapters
+        return super().get_chapters()
+
+    def process_content(self, replace_single_newlines=True):
+        if not self.pdf_doc:
+            self.load()
+
+        # 1. Extract text from all pages first
+        for page_num in range(len(self.pdf_doc)):
+            text = clean_text(self.pdf_doc[page_num].get_text())
+            
+            # Clean up common PDF artifacts:
+            text = _BRACKETED_NUMBERS_PATTERN.sub("", text)
+            text = _STANDALONE_PAGE_NUMBERS_PATTERN.sub("", text)
+            text = _PAGE_NUMBERS_AT_END_PATTERN.sub("", text)
+            text = _PAGE_NUMBERS_WITH_DASH_PATTERN.sub("", text)
+
+            page_id = f"page_{page_num + 1}"
+            self.content_texts[page_id] = text
+            self.content_lengths[page_id] = calculate_text_length(text)
+
+        # 2. Build Navigation Structure
+        toc = self.pdf_doc.get_toc()
+        
+        if not toc:
+            # Fallback: Flat list of pages if no TOC
+            self.processed_nav_structure = []
+            pages_node = {
+                "title": "Pages",
+                "src": None,
+                "children": [],
+                "has_content": False
+            }
+            # Add all pages as children
+            for page_num in range(len(self.pdf_doc)):
+               page_id = f"page_{page_num + 1}"
+               title = self._get_page_title(page_num, self.content_texts.get(page_id, ""))
+               pages_node["children"].append({
+                   "title": title,
+                   "src": page_id,
+                   "children": [],
+                   "has_content": True
+               })
+            self.processed_nav_structure.append(pages_node)
+        else:
+            self.processed_nav_structure = self._build_structure_from_toc(toc)
+
+        return self.content_texts, self.content_lengths
+
+    def _get_page_title(self, page_num, text):
+        title = f"Page {page_num + 1}"
+        if text:
+            first_line = text.split("\n", 1)[0].strip()
+            if first_line and len(first_line) < 100:
+                title += f" - {first_line}"
+        return title
+
+    def _build_structure_from_toc(self, toc):
+        # 1. Flatten TOC to easier list (page_num, title, level)
+        # fitz TOC is [[lvl, title, page, dest], ...]
+        
+        # We need to handle hierarchy. Recursive approach similar to HandlerDialog logic
+        # But we need to output the unified dictionary structure.
+        
+        # First, map pages to TOC items to identify "gap" pages
+        # AND handle the hierarchy.
+        
+        # Helper to convert fitz page number (1-based or 0-based? fitz returns 1-based usually in TOC, but we need check)
+        # fitz.Document.get_toc() returns page numbers 1-based by default? 
+        # Documentation says: "page is 1-based page number".
+        # We use 0-based for internal logic.
+        
+        bookmarks = []
+        for entry in toc:
+            lvl, title, page = entry[:3]
+            if isinstance(page, int):
+                page_idx = page - 1
+            else:
+                 # Handle potential complex destinations if necessary, but usually simple int
+                 # PyMuPDF docs say int.
+                 page_idx = -1 
+            
+            if page_idx >= 0:
+                bookmarks.append({"level": lvl, "title": title, "page": page_idx})
+
+        # Sort bookmarks by page then original order? No, maintain TOC order.
+        
+        # Algorithm:
+        # Iterate through bookmarks.
+        # Create Node.
+        # If next is deeper descendent, add to children.
+        # Also need to fill in "gap" pages between this bookmark and the next bookmark (regardless of level).
+        
+        # Let's simplify:
+        # 1. Identify which pages are covered by bookmarks.
+        # 2. Assign gap pages to the nearest preceding bookmark.
+        
+        # This is tricky because we need to build the *Tree* of bookmarks first, then insert pages into that tree.
+        
+        root_children = []
+        stack = [] # Stack of (level, list_to_append_to)
+        stack.append((0, root_children)) 
+        
+        # We also need to track the "current leaf" to attach gap pages to.
+        # Or we can attach gap pages to the bookmark node itself as children.
+        # HandlerDialog logic:
+        #   bookmark_item = QTreeWidgetItem(parent_item, [title])
+        #   ...
+        #   next_page = next_page_boundaries.get(page_num)...
+        #   for sub_page_num ...:
+        #       page_item = QTreeWidgetItem(bookmark_item, [f"Page ..."])
+        
+        # So yes, gap pages become children of the bookmark node.
+        
+        # Pre-calculate next page for each bookmark to know the range
+        # Use a flat list of (page, node) to help?
+        
+        # Re-using the HandlerDialog logic concept:
+        # 1. Create all Bookmark Nodes first (building hierarchy).
+        # 2. Store a mapping of {page_idx: processed_node} for bookmarks.
+        # 3. Iterate pages and attach to appropriate node.
+        
+        # But wait, TOC items are nested.
+        # Item A (Page 1)
+        #   Item B (Page 2)
+        # Page 3 (belongs to Item B)
+        
+        # If we just look at page ranges:
+        # Item A starts Page 1. Next bookmark starts Page 2. So Item A covers Page 1.
+        # Item B starts Page 2. Next bookmark starts Page 10. So Item B covers 2-9.
+        
+        # So we can define "Owner Node" for each page range.
+        
+        # Step 1: Build the Skeleton Tree from TOC
+        # And keep a flat list of these nodes to associate with pages.
+        
+        processed_nodes = [] # List of (page_idx, node_dict)
+        
+        for entry in bookmarks:
+            node = {
+                "title": entry["title"],
+                "src": f"page_{entry['page'] + 1}",
+                "children": [],
+                "has_content": True
+            }
+            
+            # Find parent
+            level = entry["level"]
+            
+            # Adjust stack
+            while stack and stack[-1][0] >= level:
+                stack.pop()
+            
+            parent_list = stack[-1][1]
+            parent_list.append(node)
+            
+            stack.append((level, node["children"]))
+            processed_nodes.append((entry["page"], node))
+            
+        # Step 2: Handle "Same Page" bookmarks
+        # If multiple bookmarks on same page, simple logic: they are just nodes.
+        # But we want content to be associated with them?
+        # In PDF, content is per page.
+        # So if p1 has 2 bookmarks, both point to p1 content?
+        # HandlerDialog:
+        #   if page_num in self.bookmark_items_map:
+        #      child = QTreeWidgetItem(orig, ...)
+        
+        # We can detect duplicates in processed_nodes.
+        
+        # Step 3: Add gap pages.
+        # Sort processed_nodes by page index to find ranges.
+        # Note: bookmarks might not be sorted by page (rare but possible). We assume mostly sorted.
+        sorted_bookmarks = sorted(processed_nodes, key=lambda x: x[0])
+        
+        # Set of pages that are "bookmarks"
+        bookmarked_pages = set(p for p, n in sorted_bookmarks)
+        
+        # We need to assign every page to a node.
+        # A page p is assigned to the bookmark b where b.page <= p, with max b.page.
+        # If there are multiple b on same page, it's ambiguous, usually the last one?
+        # Or the one that is "deepest"?
+        
+        # Let's iterate all pages 0 to N.
+        # Maintain "current_active_node".
+        
+        current_node = None
+        # We need a way to look up bookmarks starting at p
+        bookmarks_by_page = {}
+        for p, node in processed_nodes:
+            if p not in bookmarks_by_page:
+                bookmarks_by_page[p] = []
+            bookmarks_by_page[p].append(node)
+
+        # Special case: pages before first bookmark.
+        # HandlerDialog puts them in "uncategorized" or under root?
+        # "attach any pages without direct bookmarks under nearest preceding chapter"
+        # If no preceding, they are at root.
+        
+        # If we put them at root, we need to add them to root_children.
+        # But root_children is the TOC list.
+        # We can wrap TOC in a "Book" node? No, standard is list of nodes.
+        
+        # Let's iterate.
+        for page_num in range(len(self.pdf_doc)):
+            page_id = f"page_{page_num + 1}"
+            
+            # Check if this page STARTS bookmarks
+            if page_num in bookmarks_by_page:
+                # This page is covered by the bookmarks.
+                # If there are multiple, the LAST one usually "contains" the subsequent text?
+                # Actually, if I have:
+                # Title A (p1)
+                #   Title B (p1)
+                # Text on p1 usually belongs to Title A or B?
+                # HandlerDialog logic:
+                # First bookmark on page gets the checkbox.
+                # Subsequent bookmarks on same page are children of First.
+                
+                # In our dict structure, we already built the hierarchy based on TOC levels.
+                # So we just update `current_node` to be the "last" bookmark on this page
+                # so that subsequent pages (p+1) become children of IT.
+                
+                starts = bookmarks_by_page[page_num]
+                # The one that should receive children is likely the one that appears last in TOC order?
+                # Or the one with highest page number coverage?
+                # Usually the last opened TOC item.
+                current_node = starts[-1] 
+                
+                # Note: The bookmark node itself ALREADY points to this page_id.
+                # So we don't add a "Page X" child for the page itself if it IS the bookmark.
+                continue
+
+            # If page is NOT a bookmark, it's a "gap page".
+            # Add as child to current_node
+            title = self._get_page_title(page_num, self.content_texts.get(page_id, ""))
+            page_node = {
+                "title": title,
+                "src": page_id,
+                "children": [],
+                "has_content": True
+            }
+            
+            if current_node:
+                current_node["children"].append(page_node)
+            else:
+                # No preceding bookmark. Add to root.
+                root_children.append(page_node)
+                
+        return root_children
 
 
 class MarkdownParser(BaseBookParser):
